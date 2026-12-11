@@ -1,0 +1,12 @@
+# โปรไฟล์ Chrome (มีข้อมูลล็อกอิน Shopee) — ห้าม commit
+user-data/
+
+# ข้อมูลส่วนตัว / dump จากบัญชี
+cart_backup_*.csv
+pdp_dump.json
+*.log
+
+# ไฟล์ระบบ
+__pycache__/
+*.pyc
+.DS_Store
