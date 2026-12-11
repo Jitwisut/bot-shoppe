@@ -592,7 +592,7 @@ async (arg) => {
   let first = null;
   try { first = attempt(); } catch (e) {}
   if (first) {
-    if (first.cartCount >= 1 && arg.clickCartAt === location.href) {
+    if (first.cartCount >= 1 && arg.clickCartAt && location.pathname === '/cart' && !/[?&]itemKeys=/.test(location.search)) {
       const target = document.querySelector('[data-bot-target]');
       if (target && typeof target.click === 'function') {
         target.click();
@@ -847,7 +847,10 @@ class ShopeeBot:
         try:
             if response is not None:
                 detail = f"HTTP {response.status}"
-                if 200 <= response.status < 300:
+                if (200 <= response.status < 300 and self._cart_pending.get(request) == CART_UPDATE_PATH
+                        and not getattr(self, "_diag", False)):
+                    ok, detail = True, "ok (HTTP 2xx)"  # ไม่อ่าน body — ประหยัด ~40 ms (error จริงจะถูกจับที่ checkout)
+                elif 200 <= response.status < 300:
                     data = response.json()
                     if isinstance(data, dict):
                         error = data.get("error")
@@ -1539,6 +1542,60 @@ class ShopeeBot:
                     pass
         self.extra_tabs = []
         return True
+
+    def calibrate_reload_lead(self, fire_ts, samples=4, margin_ms=60):
+        """--reload-lead-ms auto: ก่อนเวลาขาย ~45 วิ ลองรีโหลดหน้าสินค้า samples ครั้ง
+        วัดเวลา 'เริ่มรีโหลด → หน้าใหม่ขอข้อมูลสินค้า' แล้วตั้ง lead = ค่าที่เร็วที่สุด − margin_ms
+        (ใช้ค่าเร็วสุด เพื่อให้คำขอข้อมูลจริงออกหลังเวลาขายเสมอ ถ้าออกก่อน = เห็นของหมด ต้องรีโหลดซ้ำ ~2 วิ)"""
+        default = 1800
+        while fire_ts - self.synced_now() > 50:
+            self.page.wait_for_timeout(500)
+        if fire_ts - self.synced_now() < 15:
+            log(f"เหลือเวลาไม่พอวัดความเร็วรีโหลด → ใช้ lead {default} ms", "WARN")
+            return default
+        got = {}
+
+        def on_resp(resp):
+            try:
+                if "/api/v4/pdp/get_pc" not in resp.url or got.get("t0") is None or got.get("req"):
+                    return
+                st = resp.request.timing.get("startTime", -1)
+                ts = (st / 1000.0 + self.time_offset) if st and st > 0 else self.synced_now()
+                if ts >= got["t0"]:
+                    got["req"] = ts
+            except Exception:
+                pass
+        self.page.on("response", on_resp)
+        vals = []
+        try:
+            for _ in range(samples):
+                if fire_ts - self.synced_now() < 12:
+                    break
+                got.clear()
+                got["t0"] = self.synced_now()
+                try:
+                    self.page.reload(wait_until="commit")
+                except PlaywrightError:
+                    continue
+                end = time.time() + 8
+                while not got.get("req") and time.time() < end:
+                    self.page.wait_for_timeout(10)
+                if got.get("req"):
+                    vals.append((got["req"] - got["t0"]) * 1000)
+                self.page.wait_for_timeout(1200)
+        finally:
+            try:
+                self.page.remove_listener("response", on_resp)
+            except Exception:
+                pass
+        if not vals:
+            log(f"วัดความเร็วรีโหลดไม่ได้ → ใช้ lead {default} ms", "WARN")
+            return default
+        lead = int(min(vals) - margin_ms)
+        lead = max(800, min(3000, lead))
+        log("วัดความเร็วรีโหลด: " + ", ".join(f"{v:.0f}" for v in vals)
+            + f" ms → ตั้ง --reload-lead-ms {lead} (เร็วสุด − {margin_ms} ms)", "TIME")
+        return lead
 
     def early_reload_until(self, target_ts, reload_lead_ms, use_code, model_id, model_name):
         """รีโหลดก่อนเวลา reload_lead_ms แล้วเตรียมปุ่มให้พร้อมกดตรงเวลา
@@ -2370,6 +2427,8 @@ class ShopeeBot:
             self.set_quantity_ui(qty)
 
             do_reload = False
+            if str(reload_lead_ms).strip().lower() == "auto":
+                reload_lead_ms = str(self.calibrate_reload_lead(target_ts - lead_ms / 1000.0))
             leads = [int(x) for x in str(reload_lead_ms).split(",") if x.strip()] if reload_lead_ms else []
             if len(leads) > 1:
                 self.open_extra_tabs(len(leads) - 1, url)
@@ -2833,7 +2892,7 @@ def main():
     b.add_argument("--reload", action="store_true",
                    help="รีโหลดหน้าสินค้าทันทีเมื่อถึงเวลา --at (ใช้กรณีปุ่มซื้อยังกดไม่ได้ก่อนถึงเวลา)")
     b.add_argument("--reload-lead-ms", type=str, default="0",
-                   help="รีโหลดหน้าสินค้าก่อนเวลา --at กี่ ms (เช่น 1500) ให้หน้าใหม่โหลดเสร็จพอดีเวลาขาย "
+                   help="รีโหลดหน้าสินค้าก่อนเวลา --at กี่ ms (เช่น 1500 หรือ auto = วัดความเร็วรีโหลดจริงก่อนเวลาขาย ~45 วิ แล้วตั้งให้เอง) ให้หน้าใหม่โหลดเสร็จพอดีเวลาขาย "
                         "— ถ้าหน้าใหม่ดึงข้อมูลก่อนเวลาขายและปุ่มยังกดไม่ได้ จะรีโหลดซ้ำทันทีตอนถึงเวลา "
                         "| ใส่หลายค่าคั่นด้วยจุลภาค (เช่น 2100,1900,1700) = เปิดหลายแท็บ รีโหลดคนละเวลา "
                         "ใช้แท็บแรกที่ได้ข้อมูลสินค้าหลังเวลาขาย")
